@@ -1,0 +1,90 @@
+[package]
+edition      = "2024"
+name         = "bt-audio-source-esp32"
+rust-version = "1.100"
+version      = "0.1.0"
+
+[[bin]]
+name = "bt-audio-source-esp32"
+path = "./src/bin/main.rs"
+
+[dependencies]
+esp-hal = { path = "../esp-hal/esp-hal", features = ["defmt", "esp32", "unstable"] }
+
+esp-rtos = { path = "../esp-hal/esp-rtos", features = [
+  "defmt",
+  "embassy",
+  "esp-alloc",
+  "esp-radio",
+  "esp32",
+] }
+
+esp-bootloader-esp-idf = { path = "../esp-hal/esp-bootloader-esp-idf", features = ["defmt", "esp32"] }
+
+esp-alloc = { path = "../esp-hal/esp-alloc", features = ["defmt", "esp32"] }
+esp-backtrace = { path = "../esp-hal/esp-backtrace", features = [
+  "defmt",
+  "esp32",
+  "panic-handler",
+] }
+esp-println = { path = "../esp-hal/esp-println", features = ["defmt-espflash", "esp32"] }
+esp-radio = { path = "../esp-hal/esp-radio", features = [
+  "ble",
+  "defmt",
+  "esp-alloc",
+  "esp32",
+  "unstable",
+] }
+
+# embassy-executor = { path = "../embassy/embassy-executor", features = ["defmt"] }
+# embassy-futures = { path = "../embassy/embassy-futures" }
+# embassy-sync = { path = "../embassy/embassy-sync", features = ["defmt"] }
+# embassy-time = { path = "../embassy/embassy-time", features = [
+#     "defmt",
+#     "defmt-timestamp-uptime",
+# ] }
+
+embassy-executor = { version = "0.10", features = ["defmt"] }
+embassy-futures = "0.1"
+embassy-sync = { version = "0.8", features = ["defmt"] }
+embassy-time = { version = "0.5", features = [
+    "defmt",
+    "defmt-timestamp-uptime",
+] }
+
+bt-hci = "0.11"
+
+bt-classic-a2dp = { path = "../bt-classic-rs/bt-classic-a2dp", features = ["defmt"] }
+bt-classic-avrcp = { path = "../bt-classic-rs/bt-classic-avrcp", features = ["defmt"] }
+bt-classic-core = { path = "../bt-classic-rs/bt-classic-core", features = ["defmt"] }
+bt-classic-embassy = { path = "../bt-classic-rs/bt-classic-embassy" }
+
+# cortex-m = { version = "0.7", features = ["inline-asm"] }
+# cortex-m-rt = "0.7"
+# critical-section = "1"
+defmt = "1"
+static_cell = "2"
+
+# `bt-classic-embassy` depends on the crates.io `embassy-time`; redirect it (and
+# the crates that share its `links` key) to the local checkout so the whole graph
+# uses one time driver and one `Instant` type.
+# [patch.crates-io]
+# embassy-time = { path = "../embassy/embassy-time" }
+# embassy-time-driver = { path = "../embassy/embassy-time-driver" }
+# embassy-time-queue-utils = { path = "../embassy/embassy-time-queue-utils" }
+# embassy-sync = { path = "../embassy/embassy-sync" }
+# embassy-futures = { path = "../embassy/embassy-futures" }
+
+# For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
+[profile.dev]
+# The default debug profile is too slow and too big for resource-constrained devices.
+# Always build with some optimizations enabled.
+opt-level = "s"
+#opt-level = 2
+#debug = 2
+
+[profile.release]
+codegen-units = 1     # LLVM can perform better optimizations using a single thread
+debug         = 2     # prefer slower builds but better debugging experience
+lto           = 'fat'
+opt-level     = 's'
