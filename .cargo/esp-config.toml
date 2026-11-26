@@ -1,3 +1,3 @@
 # Keep user/runtime configuration values in this file.
 [env]
-DEFMT_LOG="info"
+DEFMT_LOG="info,bt_classic_core=trace"

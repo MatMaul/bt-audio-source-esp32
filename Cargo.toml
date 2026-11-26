@@ -45,18 +45,16 @@ esp-radio = { path = "../esp-hal/esp-radio", features = [
 # ] }
 
 embassy-executor = { version = "0.10", features = ["defmt"] }
-embassy-futures = "0.1"
-embassy-sync = { version = "0.8", features = ["defmt"] }
 embassy-time = { version = "0.5", features = [
     "defmt",
     "defmt-timestamp-uptime",
 ] }
 
-bt-hci = "0.11"
-
 bt-classic-a2dp = { path = "../bt-classic-rs/bt-classic-a2dp", features = ["defmt"] }
-bt-classic-avrcp = { path = "../bt-classic-rs/bt-classic-avrcp", features = ["defmt"] }
-bt-classic-core = { path = "../bt-classic-rs/bt-classic-core", features = ["defmt"] }
+bt-classic-core = { path = "../bt-classic-rs/bt-classic-core", features = [
+  "alloc",
+  "defmt",
+] }
 bt-classic-embassy = { path = "../bt-classic-rs/bt-classic-embassy" }
 
 # cortex-m = { version = "0.7", features = ["inline-asm"] }
@@ -83,8 +81,19 @@ opt-level = "s"
 #opt-level = 2
 #debug = 2
 
+[profile.dev.package.bt-classic-sbc]
+# SBC encoding is the one hot loop in the audio path; keep it faster than the
+# rest of the debug image so the source can keep up with the packet deadline.
+opt-level = 3
+
 [profile.release]
 codegen-units = 1     # LLVM can perform better optimizations using a single thread
 debug         = 2     # prefer slower builds but better debugging experience
 lto           = 'fat'
 opt-level     = 's'
+
+[profile.release.package.bt-classic-sbc]
+# The encoder is the hot loop in the audio path; keep it faster than the
+# size-optimized rest of the image so the source keeps up with the packet
+# deadline.
+opt-level = 3

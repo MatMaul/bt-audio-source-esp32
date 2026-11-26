@@ -108,14 +108,10 @@ name = "bt-audio-source-esp32"
 version = "0.1.0"
 dependencies = [
  "bt-classic-a2dp",
- "bt-classic-avrcp",
  "bt-classic-core",
  "bt-classic-embassy",
- "bt-hci 0.11.0",
  "defmt 1.2.0",
  "embassy-executor",
- "embassy-futures",
- "embassy-sync",
  "embassy-time",
  "esp-alloc",
  "esp-backtrace",
@@ -133,16 +129,6 @@ version = "0.0.1"
 dependencies = [
  "bt-classic-core",
  "bt-classic-sbc",
- "defmt 1.2.0",
- "derive_more",
-]
-
-[[package]]
-name = "bt-classic-avrcp"
-version = "0.0.1"
-dependencies = [
- "bt-classic-core",
- "bt-classic-obex",
  "defmt 1.2.0",
  "derive_more",
 ]
@@ -168,15 +154,6 @@ dependencies = [
  "embassy-time",
  "embedded-io 0.7.1",
  "embedded-io-async 0.7.0",
-]
-
-[[package]]
-name = "bt-classic-obex"
-version = "0.0.1"
-dependencies = [
- "bt-classic-core",
- "defmt 1.2.0",
- "derive_more",
 ]
 
 [[package]]
