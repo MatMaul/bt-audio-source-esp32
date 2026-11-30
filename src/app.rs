@@ -21,7 +21,8 @@
 
 use bt_classic_a2dp::AUDIO_SOURCE_RECORD;
 use bt_classic_avrcp::{
-    AvrcpConfig, AvrcpEvent, NotificationEvent, NotificationValue, PlayStatus, SmallAvrcpTarget,
+    AvrcpConfig, AvrcpEvent, ControlOnlyAvrcpTarget, NotificationEvent, NotificationValue,
+    PlayStatus,
 };
 use bt_classic_core::sdp::{BROWSE_GROUP_LIST, SERVICE_CLASS_ID_LIST, SERVICE_RECORD_HANDLE};
 use bt_classic_core::{
@@ -256,7 +257,7 @@ pub struct App {
     stream: A2dpTone,
     /// The AVRCP target, so a sink finds the remote-control service it probes
     /// for and can send its media keys and absolute-volume updates.
-    avrcp: SmallAvrcpTarget,
+    avrcp: ControlOnlyAvrcpTarget,
     /// Deferred actions for both profiles. A2DP and AVRCP are serviced
     /// sequentially over the same stack, so they share one queue instead of
     /// paying for a second `PendingActions`.
@@ -323,7 +324,7 @@ impl App {
             security,
             bonds,
             stream: A2dpTone::new(),
-            avrcp: SmallAvrcpTarget::new(AvrcpConfig {
+            avrcp: ControlOnlyAvrcpTarget::new(AvrcpConfig {
                 browsing: false,
                 ..AvrcpConfig::default()
             })
