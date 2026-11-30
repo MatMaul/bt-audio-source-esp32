@@ -1,3 +1,8 @@
 # Keep user/runtime configuration values in this file.
 [env]
-DEFMT_LOG="info,bt_classic_core=trace"
+# Keep the real-time audio path quiet by default. Set
+# DEFMT_LOG="info,bt_classic_core=trace" when debugging HCI/ACL traffic:
+# dumping every media packet over the log UART starves the 8 ms A2DP pacing.
+#DEFMT_LOG="info"
+#DEFMT_LOG="info,bt_classic_core=trace"
+DEFMT_LOG="info,bt_audio_source_esp32=debug"

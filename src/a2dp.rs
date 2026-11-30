@@ -7,22 +7,48 @@
 //! opens the AVDTP signaling channel itself is allowed to drive the setup;
 //! otherwise the source initiates after a short grace period.
 
-use bt_classic_a2dp::codec::{Capabilities, MAX_PCM_SAMPLES, Preferences, SamplingFrequency};
-use bt_classic_a2dp::{A2dpEvent, A2dpSource, DEFAULT_PCM_SAMPLES, SourceConfig, SourceState};
+use bt_classic_a2dp::avdtp::SessionConfig;
+use bt_classic_a2dp::codec::{
+    BitpoolPolicy, Capabilities, MAX_PCM_SAMPLES, Preferences, SamplingFrequency,
+};
+use bt_classic_a2dp::{A2dpEvent, A2dpSource, SourceConfig, SourceState};
 use bt_classic_core::pcm::PcmRing;
 use bt_classic_core::{
-    BdAddr, ConnHandle, Duration, Error as CoreError, Event, Instant, PendingActions, StackOps,
+    BdAddr, ChannelId, ConnHandle, Duration, Error as CoreError, Event, Instant, L2capMode,
+    PendingActions, StackOps,
 };
 use defmt::{debug, info, warn};
 use static_cell::StaticCell;
 
 use crate::tone::{FREQUENCY_HZ, Tone};
 
+/// PCM ring capacity in interleaved samples.
+///
+/// 24,576 i16 samples is 96 stereo SBC frames, about 256 ms at 48 kHz. This
+/// covers an ERTM retransmission (200 ms default) plus scheduling jitter,
+/// otherwise a recovered radio packet still becomes an underrun. The ring
+/// cannot be larger: the ESP32 has only 128 KiB of static DRAM, which must also
+/// hold the embassy main future and the Bluetooth stack.
+const PCM_SAMPLES: usize = 24_576;
+
 /// Encoded PCM. `StaticCell` hands out the `&'static mut` that `PcmRing` needs.
-static PCM: StaticCell<[i16; DEFAULT_PCM_SAMPLES]> = StaticCell::new();
+static PCM: StaticCell<[i16; PCM_SAMPLES]> = StaticCell::new();
 
 /// How long to wait before reconnecting the profile after a failure.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Preferred SBC sampling rate.
+///
+/// 44.1 kHz is the A2DP mandatory rate and the safest choice for TWS sinks;
+/// 48 kHz remains advertised, but is only used if the sink rejects 44.1 kHz.
+const SAMPLE_RATE: SamplingFrequency = SamplingFrequency::Hz44100;
+
+/// Target SBC bitrate in bits per second.
+///
+/// 229 kbps leaves the controller and the link more headroom than the 328 kbps
+/// A2DP high-quality point, which matters when the controller's ACL queue
+/// stalls during RF retries. The tone does not need the extra bitrate.
+const TARGET_BITRATE: u32 = 229_000;
 
 /// How long to wait for the sink to open the AVDTP signaling channel itself.
 ///
@@ -35,15 +61,35 @@ const PEER_INITIATE_GRACE: Duration = Duration::from_secs(1);
 
 /// SBC frames per RTP packet.
 ///
-/// Three frames is about 8 ms at 48 kHz. The MTU would allow five, but smaller
-/// packets cut the packetisation part of the latency in half.
-const FRAMES_PER_PACKET: u8 = 3;
+/// Eight frames is about 23 ms at 44.1 kHz. The facade clamps this to the
+/// negotiated packet budget, so a higher bitpool simply yields fewer frames.
+/// Larger packets mean the controller's fixed ACL queue covers more audio and
+/// the packet rate is lower, which gives the link more slack during RF retries.
+const FRAMES_PER_PACKET: u8 = 8;
 
 /// How much audio to keep queued in the PCM ring, in SBC frames.
 ///
-/// Enough for several full packets, so the encoder is never handed an
-/// almost-empty ring and forced into one-frame packets.
-const TARGET_BUFFERED_FRAMES: usize = 8;
+/// The ring holds 96 frames, so keeping it near full leaves about 256 ms of
+/// pre-buffer. That covers an ERTM retransmission and keeps `poll_media` from
+/// falling into the one-frame fallback or underrunning the sink.
+const TARGET_BUFFERED_FRAMES: usize = 96;
+
+/// Ask the sink for L2CAP Enhanced Retransmission on the media channel.
+///
+/// Off by default: this L2CAP implementation has one SDU outstanding, so the
+/// source cannot send the next media packet until the sink acknowledges the
+/// previous ERTM SDU. A delayed ack becomes a 50-100 ms audio gap. Basic mode
+/// relies on the controller's ACL retransmissions instead and keeps the timer
+/// pacing. Turn this on only to experiment with a sink whose ERTM acks are
+/// prompt.
+const MEDIA_ERTM: bool = false;
+
+/// Log a warning when media production stalls longer than this.
+///
+/// Normal packet spacing is about 13 ms, so anything this large is a real gap
+/// rather than scheduler jitter. The warning is emitted at boundaries only, so
+/// it does not spam the log.
+const MEDIA_GAP_LOG_MS: u64 = 50;
 
 /// The A2DP source facade and its tone generator.
 pub struct A2dpTone {
@@ -54,6 +100,13 @@ pub struct A2dpTone {
     retry_at: Option<Instant>,
     /// When to open the signaling channel if the peer has not done so first.
     initiate_at: Option<Instant>,
+    /// The media channel has no SDU outstanding, so `poll_media` can produce
+    /// the next packet without hitting a busy L2CAP channel.
+    media_ready: bool,
+    /// When the last media packet was queued, for gap diagnostics.
+    last_media_at: Option<Instant>,
+    /// When the current media SDU became outstanding, for stall diagnostics.
+    media_blocked_at: Option<Instant>,
     psms_registered: bool,
 }
 
@@ -61,18 +114,22 @@ impl A2dpTone {
     /// Creates the source, encoding from the static PCM ring.
     pub fn new() -> Self {
         let preferences = Preferences {
-            // SBC supports 48 kHz on every A2DP sink, so asking for it first
-            // keeps the tone at a rate most sinks handle without resampling.
-            frequency: SamplingFrequency::Hz48000,
+            frequency: SAMPLE_RATE,
+            bitpool: BitpoolPolicy::TargetBitrate(TARGET_BITRATE),
             ..Preferences::default()
         };
+        let mut avdtp = SessionConfig::default();
+        if MEDIA_ERTM {
+            avdtp.media_mode = L2capMode::EnhancedRetransmission;
+        }
         let config = SourceConfig {
             local_capabilities: Capabilities::a2dp_mandatory(),
             preferences,
             frames_per_packet: FRAMES_PER_PACKET,
+            avdtp,
             ..SourceConfig::default()
         };
-        let source = A2dpSource::new(config, PcmRing::new(PCM.init([0; DEFAULT_PCM_SAMPLES])))
+        let source = A2dpSource::new(config, PcmRing::new(PCM.init([0; PCM_SAMPLES])))
             .expect("A2DP source configuration");
 
         Self {
@@ -81,12 +138,33 @@ impl A2dpTone {
             tone: Tone::new(),
             retry_at: None,
             initiate_at: None,
+            media_ready: false,
+            last_media_at: None,
+            media_blocked_at: None,
             psms_registered: false,
         }
     }
 
     /// Applies a core event.
     pub fn on_event(&mut self, now: Instant, event: &Event<'_>) {
+        let media_cid = self.source.media_cid();
+        if let Event::L2capTxReady { cid } = event
+            && Some(*cid) == media_cid
+        {
+            if let Some(at) = self.media_blocked_at.take() {
+                let stalled = now.elapsed_since(at).as_millis();
+                if stalled >= MEDIA_GAP_LOG_MS {
+                    warn!("a2dp: media channel stalled {} ms", stalled);
+                }
+            }
+            self.media_ready = true;
+        }
+        if let Event::L2capChannelClosed { cid, .. } = event
+            && Some(*cid) == media_cid
+        {
+            self.media_ready = false;
+            self.media_blocked_at = None;
+        }
         if let Err(error) = self.source.handle_core_event(now, event) {
             warn!("a2dp: input rejected: {}", error);
         }
@@ -163,16 +241,37 @@ impl A2dpTone {
 
         self.feed();
 
-        // `poll_media` only produces when the pacing deadline is due.
-        while let Some(media) = self.source.poll_media() {
+        // `poll_media` only produces when the pacing deadline is due. Produce
+        // at most one packet per pass and only when the previous SDU has left
+        // the L2CAP channel; the runner re-enters `service` while the deadline
+        // is still due, so a backlog drains without dropping encoded packets.
+        if self.media_ready
+            && let Some(media) = self.source.poll_media()
+        {
             match media.apply(stack) {
-                Ok(()) => {}
-                Err(CoreError::WouldBlock) => {
-                    // A busy channel drops the packet; the sink conceals it as a
-                    // gap and the next packet carries the marker.
-                    debug!("a2dp: media channel busy, packet dropped");
+                Ok(()) => {
+                    if let Some(last) = self.last_media_at {
+                        let gap = now.elapsed_since(last).as_millis();
+                        if gap >= MEDIA_GAP_LOG_MS {
+                            warn!("a2dp: media gap {} ms", gap);
+                        }
+                    }
+                    self.last_media_at = Some(now);
+                    self.media_blocked_at = Some(now);
+                    self.media_ready = false;
                 }
-                Err(error) => debug!("a2dp: media send failed: {}", error),
+                Err(CoreError::WouldBlock) => {
+                    // The previous SDU is still queued; its `L2capTxReady` will
+                    // make the channel available again.
+                    debug!("a2dp: media channel busy");
+                    self.media_ready = false;
+                    self.media_blocked_at = Some(now);
+                }
+                Err(error) => {
+                    debug!("a2dp: media send failed: {}", error);
+                    self.media_ready = false;
+                    self.media_blocked_at = None;
+                }
             }
         }
     }
@@ -192,6 +291,11 @@ impl A2dpTone {
         matches!(self.source.state(), SourceState::Streaming)
     }
 
+    /// Returns the local media channel, once it is open.
+    pub fn media_cid(&self) -> Option<ChannelId> {
+        self.source.media_cid()
+    }
+
     /// Returns whether a stream is being negotiated or is running.
     fn feeding(&self) -> bool {
         matches!(
@@ -207,6 +311,9 @@ impl A2dpTone {
                 // A fresh ACL link starts a fresh setup attempt.
                 self.retry_at = None;
                 self.initiate_at = None;
+                self.media_ready = false;
+                self.last_media_at = None;
+                self.media_blocked_at = None;
                 info!("a2dp: connected to {} on {}", addr, handle)
             }
             A2dpEvent::Configured { codec, .. } => {
@@ -214,23 +321,35 @@ impl A2dpTone {
                 let channels = codec.channels();
                 self.tone.set_format(sample_rate, channels);
                 info!(
-                    "a2dp: {} Hz, {} channel(s), streaming a {} Hz tone",
-                    sample_rate, channels, FREQUENCY_HZ
+                    "a2dp: {} Hz, {} channel(s), bitpool {}, streaming a {} Hz tone",
+                    sample_rate, channels, codec.sbc.bitpool, FREQUENCY_HZ
                 );
             }
-            A2dpEvent::Streaming { handle } => info!("a2dp: streaming on {}", handle),
-            A2dpEvent::Suspended { .. } => info!("a2dp: stream suspended"),
+            A2dpEvent::Streaming { handle } => {
+                self.media_ready = true;
+                self.last_media_at = Some(now);
+                self.media_blocked_at = None;
+                info!("a2dp: streaming on {}", handle)
+            }
+            A2dpEvent::Suspended { .. } => {
+                self.media_ready = false;
+                self.media_blocked_at = None;
+                info!("a2dp: stream suspended")
+            }
             A2dpEvent::Disconnected { reason, .. } => {
                 info!("a2dp: disconnected: {}", reason);
                 self.retry_at = None;
                 self.initiate_at = None;
+                self.media_ready = false;
+                self.last_media_at = None;
+                self.media_blocked_at = None;
             }
             A2dpEvent::SecurityRequired { .. } => debug!("a2dp: link security required"),
             A2dpEvent::DelayReported { delay, .. } => {
                 debug!("a2dp: sink reports {} tenth(s) of a ms of delay", delay)
             }
             A2dpEvent::PcmUnderrun { frames, .. } => {
-                debug!("a2dp: {} frame(s) of PCM underrun", frames)
+                warn!("a2dp: {} frame(s) of PCM underrun", frames)
             }
             A2dpEvent::PcmOverrun { frames, .. } => {
                 debug!("a2dp: {} frame(s) of PCM overrun", frames)
@@ -243,6 +362,9 @@ impl A2dpTone {
                 let _ = self.source.disconnect(now);
                 self.retry_at = Some(now.wrapping_add(RETRY_DELAY));
                 self.initiate_at = None;
+                self.media_ready = false;
+                self.last_media_at = None;
+                self.media_blocked_at = None;
             }
         }
     }

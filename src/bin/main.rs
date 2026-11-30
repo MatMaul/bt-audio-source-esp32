@@ -20,6 +20,15 @@ use esp_println as _;
 
 extern crate alloc;
 
+// ESP-IDF's `esp_bredr_tx_power_set` is a thin wrapper around this controller
+// entry point, which is part of the linked `btdm_app` controller. The controller
+// defaults to a +3 dBm BR/EDR TX power ceiling; allowing +9 dBm gives the PCB
+// antenna roughly twice the usable range. Values are the `esp_power_level_t`
+// indices: 4 = 0 dBm, 7 = +9 dBm.
+unsafe extern "C" {
+    fn bredr_txpwr_set(min_power_level: i32, max_power_level: i32) -> i32;
+}
+
 // This creates a default app-descriptor required by the esp-idf bootloader.
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -84,14 +93,23 @@ async fn main(_spawner: Spawner) -> ! {
     )
     .unwrap();
 
-    let stack = BtStack::new(stack_config());
-    if let Some(error) = stack.sdp_config_error() {
-        warn!("SDP database is invalid: {}", error);
+    // The controller is enabled by `BleConnector::new`, which is the state this
+    // call requires. Raise the ceiling (and keep 0 dBm as the floor) before any
+    // RF activity so inquiry, page, and the ACL link all use it.
+    unsafe {
+        let result = bredr_txpwr_set(4, 7);
+        if result != 0 {
+            warn!("BR/EDR TX power setting failed: {}", result);
+        }
     }
 
     // `Runner` initializes the stack on its first pass, then drives the
-    // discovery/pairing application over HCI.
-    let mut runner = Runner::new(stack, connector, app);
+    // discovery/pairing application over HCI. Constructing the stack inline
+    // keeps it out of the async main future twice.
+    let mut runner = Runner::new(BtStack::new(stack_config()), connector, app);
+    if let Some(error) = runner.stack().sdp_config_error() {
+        warn!("SDP database is invalid: {}", error);
+    }
     if let Err(error) = runner.run().await {
         warn!("Bluetooth runner stopped: {}", defmt::Debug2Format(&error));
     }

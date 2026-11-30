@@ -51,8 +51,8 @@ embassy-time = { version = "0.5", features = [
 ] }
 
 bt-classic-a2dp = { path = "../bt-classic-rs/bt-classic-a2dp", features = ["defmt"] }
+bt-classic-avrcp = { path = "../bt-classic-rs/bt-classic-avrcp", features = ["defmt"] }
 bt-classic-core = { path = "../bt-classic-rs/bt-classic-core", features = [
-  "alloc",
   "defmt",
 ] }
 bt-classic-embassy = { path = "../bt-classic-rs/bt-classic-embassy" }
@@ -77,9 +77,8 @@ static_cell = "2"
 [profile.dev]
 # The default debug profile is too slow and too big for resource-constrained devices.
 # Always build with some optimizations enabled.
-opt-level = "s"
-#opt-level = 2
-#debug = 2
+opt-level = 2
+debug = 2
 
 [profile.dev.package.bt-classic-sbc]
 # SBC encoding is the one hot loop in the audio path; keep it faster than the
@@ -90,7 +89,7 @@ opt-level = 3
 codegen-units = 1     # LLVM can perform better optimizations using a single thread
 debug         = 2     # prefer slower builds but better debugging experience
 lto           = 'fat'
-opt-level     = 's'
+opt-level     = 3
 
 [profile.release.package.bt-classic-sbc]
 # The encoder is the hot loop in the audio path; keep it faster than the

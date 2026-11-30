@@ -13,19 +13,25 @@
 //! - it accepts an inbound link from a peer that pages us instead;
 //! - once the link is secure it opens an AVDTP stream and plays a fixed sine
 //!   tone, which makes the audio path testable with nothing but the board;
+//! - it serves an AVRCP target record and accepts the sink's AVCTP channel, so
+//!   earbuds that probe the remote-control service find it instead of hanging
+//!   up after the A2DP stream starts;
 //! - it persists the most recent link key in a dedicated flash partition, so
 //!   the next boot pages the same peer and reconnects without pairing again.
 
 use bt_classic_a2dp::AUDIO_SOURCE_RECORD;
+use bt_classic_avrcp::{
+    AvrcpConfig, AvrcpEvent, NotificationEvent, NotificationValue, PlayStatus, SmallAvrcpTarget,
+};
 use bt_classic_core::sdp::{BROWSE_GROUP_LIST, SERVICE_CLASS_ID_LIST, SERVICE_RECORD_HANDLE};
 use bt_classic_core::{
     AUTH_REQUIREMENT_BONDING, Attribute, BdAddr, ClassOfDevice, ConnHandle, DeviceInfo, Duration,
     EirAdvertisement, Event, InquiryMode, InquiryParams, Instant, IoCapabilities, LinkKey,
-    PairingAuthorization, PinCode, Role, ScanEnable, SdpConfig, SecurityConfig, SecurityManager,
-    ServiceRecord, Stack, StackConfig, Status, Value, sdp_records, well_known,
+    PairingAuthorization, PendingActions, PinCode, Role, ScanEnable, SdpConfig, SecurityConfig,
+    SecurityManager, ServiceRecord, Stack, StackConfig, Status, Value, sdp_records, well_known,
 };
 use bt_classic_embassy::Application;
-use defmt::{info, warn};
+use defmt::{debug, info, warn};
 
 use crate::a2dp::A2dpTone;
 use crate::bond::BondStore;
@@ -42,7 +48,18 @@ const LOCAL_CLASS_OF_DEVICE: ClassOfDevice = ClassOfDevice::new(0x24_04_1C);
 /// The Device ID (PnP Information) record comes first because common sinks,
 /// including the Bose QC35, query it before anything else and stop service
 /// discovery when no record matches.
-static SDP_RECORDS: &[ServiceRecord] = sdp_records![PNP_INFORMATION_RECORD, AUDIO_SOURCE_RECORD];
+/// The AVRCP target record. Sinks such as TWS earbuds query it after A2DP and
+/// some do not play audio until they find it.
+static AVRCP_TARGET_RECORD: ServiceRecord = bt_classic_avrcp::avrcp_target_record!(
+    bt_classic_avrcp::sdp::target_features::DEFAULT,
+    bt_classic_avrcp::sdp::AVRCP_PROFILE_VERSION
+);
+
+static SDP_RECORDS: &[ServiceRecord] = sdp_records![
+    PNP_INFORMATION_RECORD,
+    AUDIO_SOURCE_RECORD,
+    AVRCP_TARGET_RECORD
+];
 
 /// Device ID (PnP Information) record handle, in the application range.
 const PNP_RECORD_HANDLE: u32 = 0x0009_0001;
@@ -143,7 +160,15 @@ const MAX_PAGE_ATTEMPTS: u8 = 3;
 /// A single-connection stack: enough for one earbud, the AVDTP signaling and
 /// media channels, an SDP channel, and one spare. Each L2CAP channel carries
 /// `L2CAP_MTU`-sized RX and TX buffers, so the capacity is kept tight.
-pub type BtStack = Stack<1, 4, 1024, 672, 8, 64>;
+pub type BtStack = Stack<1, 5, 1024, 672, 8, 64>;
+
+/// Ignores the bond stored in flash at boot.
+///
+/// The board then behaves as it does on a first run: it restores neither the
+/// stored peer nor its link key, so the next connection pairs again, and the
+/// fresh link key is written over the stored record. Set this to `true` while
+/// developing the pairing flow so a stale test bond cannot short-circuit it.
+const IGNORE_STORED_BOND: bool = false;
 
 /// Optional fixed peer to page when no bond is stored, in HCI wire order
 /// (least-significant octet first, i.e. the reverse of the printed
@@ -194,8 +219,9 @@ pub fn stack_config() -> StackConfig {
         // A source owns the piconet, like the phone it emulates.
         accept_role: Role::Central,
         accept_incoming_sco: false,
-        // Gate ACL output on the controller's buffer count so a stalled link is
-        // reported instead of silently overflowing the controller ring.
+        // Enable HCI flow control in both directions: outbound ACL is gated on
+        // the controller's buffer count, and the stack returns inbound host
+        // buffers with `Host Number Of Completed Packets`.
         controller_to_host_flow_control: true,
         host_acl_mtu: 1024,
         host_acl_packets: 8,
@@ -220,6 +246,18 @@ pub struct App {
     bonds: Option<BondStore>,
     /// The A2DP tone stream.
     stream: A2dpTone,
+    /// The AVRCP target, so a sink finds the remote-control service it probes
+    /// for and can send its media keys and absolute-volume updates.
+    avrcp: SmallAvrcpTarget,
+    avrcp_pending: PendingActions,
+    avrcp_registered: bool,
+    avrcp_listening: bool,
+    /// The AVRCP target currently reports this play status.
+    avrcp_playing: bool,
+    /// Inquiry/page scanning is disabled while the A2DP stream is running.
+    scan_quiet: bool,
+    /// The negotiated media L2CAP mode has been logged for this stream.
+    media_mode_logged: bool,
     ready: bool,
     /// The address to page now.
     target: Option<BdAddr>,
@@ -243,7 +281,18 @@ pub struct App {
 impl App {
     /// Creates the application and restores the stored bond.
     pub fn new(mut bonds: Option<BondStore>) -> Self {
-        let saved = bonds.as_mut().and_then(BondStore::load);
+        let stored = bonds.as_mut().and_then(BondStore::load);
+        // Loading still advances the store's sequence number and active sector,
+        // so a bond saved after this fresh pairing supersedes the ignored
+        // record on the next boot instead of losing to its higher sequence.
+        let saved = if IGNORE_STORED_BOND {
+            if stored.is_some() {
+                info!("bond: ignoring the stored bond; pairing afresh");
+            }
+            None
+        } else {
+            stored
+        };
         let mut security = SecurityManager::new(PinCode::DEFAULT);
         if let Some(bond) = saved {
             // The core logs addresses in HCI order; print the conventional
@@ -254,7 +303,7 @@ impl App {
                 defmt::Display2Format(&bond.addr)
             );
             security.set_link_key(bond.addr, bond.key);
-        } else if bonds.is_some() {
+        } else if bonds.is_some() && !IGNORE_STORED_BOND {
             info!("bond: none stored; the first pairing will be saved");
         }
 
@@ -263,6 +312,17 @@ impl App {
             security,
             bonds,
             stream: A2dpTone::new(),
+            avrcp: SmallAvrcpTarget::new(AvrcpConfig {
+                browsing: false,
+                ..AvrcpConfig::default()
+            })
+            .expect("AVRCP target configuration"),
+            avrcp_pending: PendingActions::new(),
+            avrcp_registered: false,
+            avrcp_listening: false,
+            avrcp_playing: false,
+            scan_quiet: false,
+            media_mode_logged: false,
             ready: false,
             target: bonded.or(TARGET_ADDR),
             bonded,
@@ -524,6 +584,130 @@ impl App {
             );
         }
     }
+
+    /// Logs the media channel's negotiated L2CAP mode once per stream.
+    fn log_media_mode(&mut self, stack: &BtStack) {
+        let Some(cid) = self.stream.media_cid() else {
+            self.media_mode_logged = false;
+            return;
+        };
+        if self.media_mode_logged {
+            return;
+        }
+        if let Some(info) = stack.l2cap_channel(cid) {
+            self.media_mode_logged = true;
+            info!("a2dp: media channel mode {}", info.mode);
+        }
+    }
+
+    /// Stops inquiry/page scanning while audio is streaming.
+    ///
+    /// The source is the central and already connected, so scan windows only
+    /// steal radio time from the ACL link. They are restored as soon as the
+    /// stream stops, so a dropped link can still page us.
+    fn update_scan_mode(&mut self, stack: &mut BtStack) {
+        let streaming = self.stream.streaming();
+        if streaming && !self.scan_quiet {
+            match stack.set_scan_enable(ScanEnable::None) {
+                Ok(()) => {
+                    self.scan_quiet = true;
+                    info!("radio: scans disabled while streaming");
+                }
+                Err(error) => debug!("radio: disabling scans failed: {}", error),
+            }
+        } else if !streaming && self.scan_quiet {
+            match stack.set_scan_enable(ScanEnable::Both) {
+                Ok(()) => {
+                    self.scan_quiet = false;
+                    info!("radio: scans re-enabled");
+                }
+                Err(error) => debug!("radio: enabling scans failed: {}", error),
+            }
+        }
+    }
+
+    /// Reports the A2DP stream state through AVRCP.
+    ///
+    /// The default target state is `Stopped`; some sinks mute themselves until
+    /// the remote-control state says `Playing`.
+    fn update_avrcp_play_status(&mut self, now: Instant) {
+        let playing = self.stream.streaming();
+        if playing == self.avrcp_playing {
+            return;
+        }
+        self.avrcp_playing = playing;
+
+        let status = if playing {
+            PlayStatus::Playing
+        } else {
+            PlayStatus::Stopped
+        };
+        let mut target = self.avrcp.target();
+        target.play_status = status;
+        if let Err(error) = self.avrcp.set_target(target) {
+            debug!("avrcp: setting play status failed: {}", error);
+        }
+        if let Err(error) = self.avrcp.notify(
+            now,
+            NotificationEvent::PlaybackStatusChanged,
+            NotificationValue::PlaybackStatus(status),
+        ) {
+            debug!("avrcp: play-status notification failed: {}", error);
+        }
+    }
+
+    /// Drains the AVRCP target: the sink is the controller and sends its media
+    /// keys, notifications, and absolute-volume updates to us.
+    fn service_avrcp(&mut self, now: Instant, stack: &mut BtStack) {
+        while let Some(event) = self.avrcp.poll_event() {
+            match event {
+                AvrcpEvent::Connected { handle, role } => {
+                    info!(
+                        "avrcp: connected on {} ({})",
+                        handle,
+                        defmt::Debug2Format(&role)
+                    );
+                }
+                AvrcpEvent::Disconnected { handle, reason } => {
+                    info!("avrcp: disconnected on {}: {}", handle, reason);
+                }
+                AvrcpEvent::Passthrough {
+                    operation, pressed, ..
+                } => {
+                    debug!(
+                        "avrcp: passthrough {:?} (pressed={})",
+                        defmt::Debug2Format(&operation),
+                        pressed
+                    );
+                }
+                AvrcpEvent::Volume { absolute, .. } => {
+                    info!("avrcp: absolute volume {}", absolute);
+                }
+                AvrcpEvent::Notification { event, .. } => {
+                    debug!("avrcp: notification {:?}", defmt::Debug2Format(&event));
+                }
+                AvrcpEvent::SecurityRequired { requirements, .. } => {
+                    debug!(
+                        "avrcp: link security required: {:?}",
+                        defmt::Debug2Format(&requirements)
+                    );
+                }
+                AvrcpEvent::Error(error) => {
+                    warn!("avrcp: {}", defmt::Debug2Format(&error));
+                }
+                _ => {}
+            }
+        }
+
+        while let Some(action) = self.avrcp.poll_action() {
+            if let Err(error) = action.apply(stack, now, &mut self.avrcp_pending) {
+                warn!("avrcp: action failed: {}", error);
+            }
+        }
+        if let Err(error) = self.avrcp_pending.retry(stack, now) {
+            warn!("avrcp: deferred action retry failed: {}", error);
+        }
+    }
 }
 
 impl Default for App {
@@ -540,6 +724,9 @@ impl Application for App {
         // AVDTP setup. It never calls the stack from here; its actions are
         // applied from `service`.
         self.stream.on_event(now, &event);
+        if let Err(error) = self.avrcp.handle_core_event(now, &event) {
+            warn!("avrcp: input rejected: {}", error);
+        }
 
         match &event {
             Event::Ready { bd_addr, acl_mtu } => {
@@ -662,15 +849,21 @@ impl Application for App {
                 status: result,
                 ..
             } if !result.is_success() => {
-                // A stored key the peer no longer accepts would otherwise fail
-                // authentication on every attempt: drop it so the next try
-                // pairs afresh instead of paging into a dead bond.
                 warn!(
                     "authentication with {} failed: {}",
                     defmt::Display2Format(addr),
                     result
                 );
-                self.reject_bond();
+                // A stored key the peer no longer accepts would otherwise fail
+                // authentication on every attempt: drop it so the next try
+                // pairs afresh. A timeout is not proof the key is bad (the peer
+                // may simply have been busy reconnecting), so keep it and let
+                // the next connection retry.
+                if *result == Status::AUTHENTICATION_FAILURE
+                    || *result == Status::PIN_OR_KEY_MISSING
+                {
+                    self.reject_bond();
+                }
             }
             _ => {}
         }
@@ -687,11 +880,16 @@ impl Application for App {
             } else {
                 self.next_attempt
             };
-        bt_classic_core::earliest([link, self.stream.next_deadline()])
+        bt_classic_core::earliest([
+            link,
+            self.stream.next_deadline(),
+            self.avrcp.next_deadline(),
+        ])
     }
 
     fn handle_timeout(&mut self, now: Instant) {
         self.stream.handle_timeout(now);
+        self.avrcp.handle_timeout(now);
     }
 
     fn handle_core_error(&mut self, error: bt_classic_core::Error) {
@@ -710,6 +908,18 @@ impl Application for App {
 
         if self.ready {
             self.stream.register(stack);
+            if !self.avrcp_registered {
+                match self.avrcp.register_psms(stack) {
+                    Ok(()) => self.avrcp_registered = true,
+                    Err(error) => debug!("avrcp: registering PSMs failed: {}", error),
+                }
+            }
+            if !self.avrcp_listening {
+                match self.avrcp.listen(now) {
+                    Ok(()) => self.avrcp_listening = true,
+                    Err(error) => debug!("avrcp: listen failed: {}", error),
+                }
+            }
         }
 
         // Answer any inbound page before starting our own connection logic.
@@ -730,6 +940,10 @@ impl Application for App {
         }
 
         self.stream.service(now, stack);
+        self.log_media_mode(stack);
+        self.update_scan_mode(stack);
+        self.update_avrcp_play_status(now);
+        self.service_avrcp(now, stack);
         Ok(())
     }
 }
