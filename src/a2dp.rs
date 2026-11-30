@@ -7,15 +7,14 @@
 //! opens the AVDTP signaling channel itself is allowed to drive the setup;
 //! otherwise the source initiates after a short grace period.
 
-use bt_classic_a2dp::avdtp::SessionConfig;
 use bt_classic_a2dp::codec::{
     BitpoolPolicy, Capabilities, MAX_PCM_SAMPLES, Preferences, SamplingFrequency,
 };
 use bt_classic_a2dp::{A2dpEvent, A2dpSource, SourceConfig, SourceState};
 use bt_classic_core::pcm::PcmRing;
 use bt_classic_core::{
-    BdAddr, ChannelId, ConnHandle, Duration, Error as CoreError, Event, Instant, L2capMode,
-    PendingActions, StackOps,
+    BdAddr, ChannelId, ConnHandle, Duration, Error as CoreError, Event, Instant, PendingActions,
+    StackOps,
 };
 use defmt::{debug, info, warn};
 use static_cell::StaticCell;
@@ -25,9 +24,9 @@ use crate::tone::{FREQUENCY_HZ, Tone};
 /// PCM ring capacity in interleaved samples.
 ///
 /// 24,576 i16 samples is 96 stereo SBC frames, about 256 ms at 48 kHz. This
-/// covers an ERTM retransmission (200 ms default) plus scheduling jitter,
-/// otherwise a recovered radio packet still becomes an underrun. The ESP32 has
-/// only 128 KiB of static DRAM shared with the embassy main future and the
+/// covers a burst of baseband retransmissions plus scheduling jitter, otherwise
+/// a recovered radio packet still becomes an underrun. The ESP32 has only
+/// 128 KiB of static DRAM shared with the embassy main future and the
 /// Bluetooth stack, so the ring is kept at this size to leave stack headroom.
 const PCM_SAMPLES: usize = 24_576;
 
@@ -70,19 +69,10 @@ const FRAMES_PER_PACKET: u8 = 8;
 /// How much audio to keep queued in the PCM ring, in SBC frames.
 ///
 /// The ring holds 96 frames, so keeping it near full leaves about 256 ms of
-/// pre-buffer. That covers an ERTM retransmission and keeps `poll_media` from
-/// falling into the one-frame fallback or underrunning the sink.
+/// pre-buffer. That covers a burst of baseband retransmissions and keeps
+/// `poll_media` from falling into the one-frame fallback or underrunning the
+/// sink.
 const TARGET_BUFFERED_FRAMES: usize = 96;
-
-/// Ask the sink for L2CAP Enhanced Retransmission on the media channel.
-///
-/// Off by default: this L2CAP implementation has one SDU outstanding, so the
-/// source cannot send the next media packet until the sink acknowledges the
-/// previous ERTM SDU. A delayed ack becomes a 50-100 ms audio gap. Basic mode
-/// relies on the controller's ACL retransmissions instead and keeps the timer
-/// pacing. Turn this on only to experiment with a sink whose ERTM acks are
-/// prompt.
-const MEDIA_ERTM: bool = false;
 
 /// Log a warning when media production stalls longer than this.
 ///
@@ -117,15 +107,10 @@ impl A2dpTone {
             bitpool: BitpoolPolicy::TargetBitrate(TARGET_BITRATE),
             ..Preferences::default()
         };
-        let mut avdtp = SessionConfig::default();
-        if MEDIA_ERTM {
-            avdtp.media_mode = L2capMode::EnhancedRetransmission;
-        }
         let config = SourceConfig {
             local_capabilities: Capabilities::a2dp_mandatory(),
             preferences,
             frames_per_packet: FRAMES_PER_PACKET,
-            avdtp,
             ..SourceConfig::default()
         };
         let source = A2dpSource::new(config, PcmRing::new(PCM.init([0; PCM_SAMPLES])))
