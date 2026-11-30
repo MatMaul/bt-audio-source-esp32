@@ -9,7 +9,7 @@
 
 use bt_audio_source_esp32::app::{App, BtStack, stack_config};
 use bt_audio_source_esp32::bond::BondStore;
-use bt_classic_embassy::Runner;
+use bt_classic_embassy::{Buffers, Runner};
 use defmt::{info, warn};
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
@@ -19,6 +19,15 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
 
 extern crate alloc;
+
+/// HCI buffers sized from `BtStack` rather than `DefaultStack`, so shrinking
+/// `ACL_MTU` also shrinks the outbound ACL fragment and inbound packet buffers.
+type BtBuffers = Buffers<
+    { BtStack::MAX_CONTROLLER_PACKET },
+    { BtStack::MAX_COMMAND_LEN },
+    { BtStack::MAX_ACL_FRAGMENT },
+    { BtStack::MAX_SCO_PACKET },
+>;
 
 // ESP-IDF's `esp_bredr_tx_power_set` is a thin wrapper around this controller
 // entry point, which is part of the linked `btdm_app` controller. The controller
@@ -106,7 +115,12 @@ async fn main(_spawner: Spawner) -> ! {
     // `Runner` initializes the stack on its first pass, then drives the
     // discovery/pairing application over HCI. Constructing the stack inline
     // keeps it out of the async main future twice.
-    let mut runner = Runner::new(BtStack::new(stack_config()), connector, app);
+    let mut runner = Runner::with_buffers(
+        BtStack::new(stack_config()),
+        connector,
+        app,
+        BtBuffers::new(),
+    );
     if let Some(error) = runner.stack().sdp_config_error() {
         warn!("SDP database is invalid: {}", error);
     }

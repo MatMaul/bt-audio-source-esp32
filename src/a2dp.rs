@@ -26,9 +26,9 @@ use crate::tone::{FREQUENCY_HZ, Tone};
 ///
 /// 24,576 i16 samples is 96 stereo SBC frames, about 256 ms at 48 kHz. This
 /// covers an ERTM retransmission (200 ms default) plus scheduling jitter,
-/// otherwise a recovered radio packet still becomes an underrun. The ring
-/// cannot be larger: the ESP32 has only 128 KiB of static DRAM, which must also
-/// hold the embassy main future and the Bluetooth stack.
+/// otherwise a recovered radio packet still becomes an underrun. The ESP32 has
+/// only 128 KiB of static DRAM shared with the embassy main future and the
+/// Bluetooth stack, so the ring is kept at this size to leave stack headroom.
 const PCM_SAMPLES: usize = 24_576;
 
 /// Encoded PCM. `StaticCell` hands out the `&'static mut` that `PcmRing` needs.
@@ -94,7 +94,6 @@ const MEDIA_GAP_LOG_MS: u64 = 50;
 /// The A2DP source facade and its tone generator.
 pub struct A2dpTone {
     source: A2dpSource<'static>,
-    pending: PendingActions,
     tone: Tone,
     /// Set after a profile failure, so a reconnect cannot hammer the peer.
     retry_at: Option<Instant>,
@@ -134,7 +133,6 @@ impl A2dpTone {
 
         Self {
             source,
-            pending: PendingActions::new(),
             tone: Tone::new(),
             retry_at: None,
             initiate_at: None,
@@ -229,9 +227,17 @@ impl A2dpTone {
     }
 
     /// Applies facade actions, feeds the tone, and sends the media.
-    pub fn service<S: StackOps>(&mut self, now: Instant, stack: &mut S) {
-        if let Err(error) = bt_classic_core::drive(&mut self.source, stack, now, &mut self.pending)
-        {
+    ///
+    /// `pending` is shared with the other profiles: the application services
+    /// them sequentially over one stack, so they also share one deferred-action
+    /// queue.
+    pub fn service<S: StackOps>(
+        &mut self,
+        now: Instant,
+        stack: &mut S,
+        pending: &mut PendingActions,
+    ) {
+        if let Err(error) = bt_classic_core::drive(&mut self.source, stack, now, pending) {
             warn!("a2dp: action failed: {}", error);
         }
 

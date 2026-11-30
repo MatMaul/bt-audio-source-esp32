@@ -157,10 +157,18 @@ const INQUIRY_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// elsewhere.
 const MAX_PAGE_ATTEMPTS: u8 = 3;
 
-/// A single-connection stack: enough for one earbud, the AVDTP signaling and
-/// media channels, an SDP channel, and one spare. Each L2CAP channel carries
-/// `L2CAP_MTU`-sized RX and TX buffers, so the capacity is kept tight.
-pub type BtStack = Stack<1, 5, 1024, 672, 8, 64>;
+/// A single-connection stack: one earbud, the AVDTP signaling and media
+/// channels, the AVCTP channel AVRCP uses, and the inbound SDP server channel.
+/// That is exactly four L2CAP channels, with no spare. The source skips its own
+/// SDP search (`connect_direct`), so it never needs a fifth channel. Each L2CAP
+/// channel carries `L2CAP_MTU`-sized RX and TX buffers, so the capacity is kept
+/// tight.
+///
+/// `ACL_MTU` is 704: an L2CAP PDU on the A2DP media channel is a four-octet
+/// header plus the 672-octet SBC packet, so 704 is the smallest fragment that
+/// never splits a PDU across two ACL packets. A smaller MTU would save another
+/// kilobyte but would fragment every media packet.
+pub type BtStack = Stack<1, 4, 704, 672, 8, 64>;
 
 /// Ignores the bond stored in flash at boot.
 ///
@@ -223,7 +231,7 @@ pub fn stack_config() -> StackConfig {
         // the controller's buffer count, and the stack returns inbound host
         // buffers with `Host Number Of Completed Packets`.
         controller_to_host_flow_control: true,
-        host_acl_mtu: 1024,
+        host_acl_mtu: 704,
         host_acl_packets: 8,
         sdp: SdpConfig {
             server: Some(SDP_RECORDS),
@@ -249,7 +257,10 @@ pub struct App {
     /// The AVRCP target, so a sink finds the remote-control service it probes
     /// for and can send its media keys and absolute-volume updates.
     avrcp: SmallAvrcpTarget,
-    avrcp_pending: PendingActions,
+    /// Deferred actions for both profiles. A2DP and AVRCP are serviced
+    /// sequentially over the same stack, so they share one queue instead of
+    /// paying for a second `PendingActions`.
+    pending: PendingActions,
     avrcp_registered: bool,
     avrcp_listening: bool,
     /// The AVRCP target currently reports this play status.
@@ -317,7 +328,7 @@ impl App {
                 ..AvrcpConfig::default()
             })
             .expect("AVRCP target configuration"),
-            avrcp_pending: PendingActions::new(),
+            pending: PendingActions::new(),
             avrcp_registered: false,
             avrcp_listening: false,
             avrcp_playing: false,
@@ -700,11 +711,11 @@ impl App {
         }
 
         while let Some(action) = self.avrcp.poll_action() {
-            if let Err(error) = action.apply(stack, now, &mut self.avrcp_pending) {
+            if let Err(error) = action.apply(stack, now, &mut self.pending) {
                 warn!("avrcp: action failed: {}", error);
             }
         }
-        if let Err(error) = self.avrcp_pending.retry(stack, now) {
+        if let Err(error) = self.pending.retry(stack, now) {
             warn!("avrcp: deferred action retry failed: {}", error);
         }
     }
@@ -939,7 +950,7 @@ impl Application for App {
             self.stream.attach(now, handle, addr);
         }
 
-        self.stream.service(now, stack);
+        self.stream.service(now, stack, &mut self.pending);
         self.log_media_mode(stack);
         self.update_scan_mode(stack);
         self.update_avrcp_play_status(now);
