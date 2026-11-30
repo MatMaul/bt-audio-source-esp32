@@ -9,7 +9,7 @@
 
 use bt_audio_source_esp32::app::{App, BtStack, stack_config};
 use bt_audio_source_esp32::bond::BondStore;
-use bt_classic_embassy::{Buffers, Runner};
+use bt_classic_embassy::Runner;
 use defmt::{info, warn};
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
@@ -22,12 +22,7 @@ extern crate alloc;
 
 /// HCI buffers sized from `BtStack` rather than `DefaultStack`, so shrinking
 /// `ACL_MTU` also shrinks the outbound ACL fragment and inbound packet buffers.
-type BtBuffers = Buffers<
-    { BtStack::MAX_CONTROLLER_PACKET },
-    { BtStack::MAX_COMMAND_LEN },
-    { BtStack::MAX_ACL_FRAGMENT },
-    { BtStack::MAX_SCO_PACKET },
->;
+type BtBuffers = bt_classic_embassy::buffers_for!(BtStack);
 
 // ESP-IDF's `esp_bredr_tx_power_set` is a thin wrapper around this controller
 // entry point, which is part of the linked `btdm_app` controller. The controller

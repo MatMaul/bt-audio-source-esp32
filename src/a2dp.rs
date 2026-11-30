@@ -7,6 +7,8 @@
 //! opens the AVDTP signaling channel itself is allowed to drive the setup;
 //! otherwise the source initiates after a short grace period.
 
+use core::mem::MaybeUninit;
+
 use bt_classic_a2dp::codec::{
     BitpoolPolicy, Capabilities, MAX_PCM_SAMPLES, Preferences, SamplingFrequency,
 };
@@ -21,14 +23,20 @@ use static_cell::StaticCell;
 
 use crate::tone::{FREQUENCY_HZ, Tone};
 
+/// SBC frames the PCM ring holds at the worst-case stereo frame size.
+///
+/// One SBC frame is at most [`MAX_PCM_SAMPLES`] interleaved samples (128 per
+/// channel at two channels), so sizing the ring by frames keeps its capacity and
+/// the fill target from drifting apart. 96 frames is about 256 ms at 48 kHz.
+const PCM_FRAMES: usize = 96;
+
 /// PCM ring capacity in interleaved samples.
 ///
-/// 24,576 i16 samples is 96 stereo SBC frames, about 256 ms at 48 kHz. This
-/// covers a burst of baseband retransmissions plus scheduling jitter, otherwise
-/// a recovered radio packet still becomes an underrun. The ESP32 has only
-/// 128 KiB of static DRAM shared with the embassy main future and the
-/// Bluetooth stack, so the ring is kept at this size to leave stack headroom.
-const PCM_SAMPLES: usize = 24_576;
+/// Deriving this from [`PCM_FRAMES`] and the codec's maximum frame size keeps
+/// the ring and [`TARGET_BUFFERED_FRAMES`] in sync. The ESP32 has only 128 KiB of
+/// static DRAM shared with the embassy main future and the Bluetooth stack, so
+/// the ring is kept at this size to leave stack headroom.
+const PCM_SAMPLES: usize = PCM_FRAMES * MAX_PCM_SAMPLES;
 
 /// Encoded PCM. `StaticCell` hands out the `&'static mut` that `PcmRing` needs.
 static PCM: StaticCell<[i16; PCM_SAMPLES]> = StaticCell::new();
@@ -68,11 +76,17 @@ const FRAMES_PER_PACKET: u8 = 8;
 
 /// How much audio to keep queued in the PCM ring, in SBC frames.
 ///
-/// The ring holds 96 frames, so keeping it near full leaves about 256 ms of
-/// pre-buffer. That covers a burst of baseband retransmissions and keeps
-/// `poll_media` from falling into the one-frame fallback or underrunning the
-/// sink.
-const TARGET_BUFFERED_FRAMES: usize = 96;
+/// The ring holds [`PCM_FRAMES`] frames at the stereo maximum, so keeping it
+/// near full leaves about 256 ms of pre-buffer. A mono stream fits twice as many
+/// frames, so the same target leaves extra headroom there. This covers a burst
+/// of baseband retransmissions and keeps `poll_media` from falling into the
+/// one-frame fallback or underrunning the sink.
+const TARGET_BUFFERED_FRAMES: usize = PCM_FRAMES;
+
+// The ring and the fill target are derived from the same frame count; make that
+// invariant explicit so a future capacity change cannot silently overfill it.
+const _: () = assert!(PCM_SAMPLES.is_multiple_of(MAX_PCM_SAMPLES));
+const _: () = assert!(TARGET_BUFFERED_FRAMES <= PCM_SAMPLES / MAX_PCM_SAMPLES);
 
 /// Log a warning when media production stalls longer than this.
 ///
@@ -377,11 +391,13 @@ impl A2dpTone {
             return;
         }
 
-        let mut block = [0i16; MAX_PCM_SAMPLES];
+        // `fill` writes every sample it is given, so the scratch does not need
+        // to be zeroed first. This avoids a memset on every service pass.
+        let mut block = [MaybeUninit::<i16>::uninit(); MAX_PCM_SAMPLES];
         let mut buffered = self.source.buffered_frames();
         while buffered < TARGET_BUFFERED_FRAMES {
-            self.tone.fill(&mut block[..frame_samples]);
-            match self.source.write_pcm(&block[..frame_samples]) {
+            let samples = self.tone.fill(&mut block[..frame_samples]);
+            match self.source.write_pcm(samples) {
                 Ok(written) if written == frame_samples => buffered += 1,
                 // The ring is full (or the write failed); try again next pass.
                 _ => break,

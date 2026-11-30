@@ -5,6 +5,8 @@
 //! or stereo. Generation is a phase accumulator indexing a quarter-wave table:
 //! no floating point, no allocation, and a few instructions per frame.
 
+use core::mem::MaybeUninit;
+
 /// Frequency of the tone, in hertz (A4).
 pub const FREQUENCY_HZ: u32 = 440;
 
@@ -51,14 +53,19 @@ impl Tone {
     }
 
     /// Fills `out` with interleaved samples, advancing one step per frame.
-    pub fn fill(&mut self, out: &mut [i16]) {
+    ///
+    /// `out` may be uninitialized: every element is written, and the initialized
+    /// samples are returned.
+    pub fn fill<'a>(&mut self, out: &'a mut [MaybeUninit<i16>]) -> &'a [i16] {
         for frame in out.chunks_mut(self.channels) {
             let value = sine(self.phase) >> AMPLITUDE_SHIFT;
             for sample in frame {
-                *sample = value;
+                sample.write(value);
             }
             self.phase = self.phase.wrapping_add(self.step);
         }
+        // SAFETY: the loop wrote every element of `out`.
+        unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<i16>(), out.len()) }
     }
 }
 
